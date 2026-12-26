@@ -1,0 +1,34 @@
+{
+  "name": "mybudgetingapp",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && tsc -p tsconfig.worker.json --noEmit && vite build",
+    "lint": "oxlint",
+    "preview": "vite preview",
+    "db:local": "cf d1 migrations apply d050326f-a694-4f13-a6c4-5a77de5806a4 --local",
+    "db:remote": "node scripts/apply-remote-migrations.mjs",
+    "deploy": "cf deploy"
+  },
+  "dependencies": {
+    "jose": "^6.3.1",
+    "lucide-react": "^1.96.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.2.3",
+    "@cloudflare/workers-types": "^5.20261217.1",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "cf": "^1.4.0",
+    "oxlint": "^1.98.0",
+    "typescript": "~7.1.2",
+    "vite": "^8.4.5",
+    "wrangler": "^4.172.1"
+  }
+}
