@@ -527,7 +527,7 @@ function App() {
             <strong
               className={`total-balance-amount ${allTimeBalance < 0 ? 'negative' : 'positive'}`}
             >
-              {balanceHidden ? '••••••' : formatMoney(allTimeBalance)}
+              {balanceHidden ? '******' : formatMoney(allTimeBalance)}
             </strong>
           </div>
         </section>
