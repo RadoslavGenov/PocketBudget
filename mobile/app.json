@@ -1,0 +1,23 @@
+{
+  "expo": {
+    "name": "PocketBudget",
+    "slug": "pocketbudget-mobile",
+    "scheme": "pocketbudget",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "newArchEnabled": true,
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.pocketbudget.mobile"
+    },
+    "android": {
+      "package": "com.pocketbudget.mobile",
+      "edgeToEdgeEnabled": true
+    },
+    "plugins": ["expo-secure-store"],
+    "experiments": {
+      "typedRoutes": false
+    }
+  }
+}

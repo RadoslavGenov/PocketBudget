@@ -6,6 +6,7 @@ type Environment = {
   APP_ORIGIN?: string;
   GOOGLE_CLIENT_ID?: string;
   GOOGLE_CLIENT_SECRET?: string;
+  MOBILE_APP_SCHEME?: string;
 };
 
 type CategoryType = "expense" | "income";
@@ -50,7 +51,7 @@ type GoogleClaims = JWTPayload & {
 };
 
 type BudgetUser = { id: string; email: string; displayName: string };
-type ActiveSession = { user: BudgetUser; tokenHash: string };
+type ActiveSession = { user: BudgetUser; tokenHash: string; authMethod: "cookie" | "bearer" };
 
 const SESSION_COOKIE = "__Host-budget_session";
 const OAUTH_STATE_COOKIE = "__Host-budget_google_state";
@@ -78,6 +79,41 @@ const iconNames = new Set([
   "beer",
   "dumbbell",
   "baby",
+  "wallet",
+  "banknote",
+  "circle-dollar-sign",
+  "coins",
+  "hand-coins",
+  "landmark",
+  "shopping-cart",
+  "shirt",
+  "smartphone",
+  "laptop",
+  "wifi",
+  "wrench",
+  "fuel",
+  "train",
+  "bus",
+  "bike",
+  "calendar",
+  "camera",
+  "umbrella",
+  "leaf",
+  "heart",
+  "pill",
+  "stethoscope",
+  "graduation",
+  "pizza",
+  "salad",
+  "croissant",
+  "dog",
+  "cat",
+  "scissors",
+  "music",
+  "movie",
+  "gamepad",
+  "trending-up",
+  "credit-card",
 ]);
 
 const starterCategories: Array<Pick<CategoryRecord, "name" | "type" | "color" | "icon" | "sort_order">> = [
@@ -85,8 +121,8 @@ const starterCategories: Array<Pick<CategoryRecord, "name" | "type" | "color" | 
   { name: "Food & drink", type: "expense", color: "#E9A15B", icon: "utensils", sort_order: 2 },
   { name: "Home", type: "expense", color: "#6FA58E", icon: "house", sort_order: 3 },
   { name: "Transport", type: "expense", color: "#6E91C5", icon: "car", sort_order: 4 },
-  { name: "Shopping", type: "expense", color: "#BE83A2", icon: "shopping-bag", sort_order: 5 },
-  { name: "Health", type: "expense", color: "#D87672", icon: "heart-pulse", sort_order: 6 },
+  { name: "Shopping", type: "expense", color: "#D98D3B", icon: "shopping-bag", sort_order: 5 },
+  { name: "Health", type: "expense", color: "#E6B66F", icon: "heart-pulse", sort_order: 6 },
   { name: "Leisure", type: "expense", color: "#9B83C7", icon: "sparkles", sort_order: 7 },
   { name: "Bills", type: "expense", color: "#7F91A5", icon: "receipt-text", sort_order: 8 },
   { name: "Other", type: "expense", color: "#8A9B91", icon: "circle-ellipsis", sort_order: 9 },
@@ -203,6 +239,19 @@ async function createSession(request: Request, env: Environment, userId: string)
   return appendCookies(json({ signedIn: true }), [cookieHeader(SESSION_COOKIE, sessionToken, SESSION_TTL_SECONDS)]);
 }
 
+async function createNativeSession(env: Environment, userId: string): Promise<Response> {
+  const now = Math.floor(Date.now() / 1000);
+  const sessionToken = randomUrlToken();
+  const user = await env.DB.prepare("SELECT id, email, display_name AS displayName FROM app_users WHERE id = ?")
+    .bind(userId)
+    .first<BudgetUser>();
+  if (!user) return json({ error: "Account could not be loaded." }, 500);
+  await env.DB.prepare("INSERT INTO auth_sessions (token_hash, user_id, created_at, last_activity, expires_at) VALUES (?, ?, ?, ?, ?)")
+    .bind(await sha256(sessionToken), userId, now, now, now + SESSION_TTL_SECONDS).run();
+  await seedStarterCategories(env, userId);
+  return json({ accessToken: sessionToken, expiresIn: SESSION_TTL_SECONDS, user });
+}
+
 async function base64UrlSha256(value: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
   let binary = "";
@@ -280,8 +329,43 @@ function requiresSameOrigin(request: Request): boolean {
   return Boolean(origin && new URL(origin).origin === new URL(request.url).origin);
 }
 
-async function startGoogleSignIn(request: Request, env: Environment): Promise<Response> {
+function nativeRedirectUri(value: string | null, env: Environment): string | null {
+  if (!value) return null;
+  const scheme = (env.MOBILE_APP_SCHEME?.trim() || "pocketbudget").replace(/:$/, "");
+  try {
+    const url = new URL(value);
+    if (
+      url.protocol !== `${scheme}:` ||
+      url.hostname !== "auth" ||
+      url.pathname !== "/callback" ||
+      url.username ||
+      url.password ||
+      url.search ||
+      url.hash
+    ) return null;
+    return `${scheme}://auth/callback`;
+  } catch {
+    return null;
+  }
+}
+
+async function startGoogleSignIn(
+  request: Request,
+  env: Environment,
+  mobileRedirectUri: string | null = null,
+  mobileCodeChallenge: string | null = null,
+): Promise<Response> {
+  if (mobileRedirectUri && !mobileCodeChallenge) {
+    const destination = new URL(mobileRedirectUri);
+    destination.searchParams.set("error", "invalid-request");
+    return redirectResponse(destination.toString(), [], 302);
+  }
   if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) {
+    if (mobileRedirectUri) {
+      const destination = new URL(mobileRedirectUri);
+      destination.searchParams.set("error", "not-configured");
+      return redirectResponse(destination.toString(), [], 302);
+    }
     return authRedirect(request, env, "not-configured");
   }
 
@@ -292,9 +376,9 @@ async function startGoogleSignIn(request: Request, env: Environment): Promise<Re
 
   await env.DB.prepare("DELETE FROM oauth_states WHERE expires_at <= ?").bind(now).run();
   await env.DB.prepare(
-    "INSERT INTO oauth_states (state_hash, nonce, code_verifier, expires_at) VALUES (?, ?, ?, ?)",
+    "INSERT INTO oauth_states (state_hash, nonce, code_verifier, expires_at, native_redirect_uri, native_code_challenge) VALUES (?, ?, ?, ?, ?, ?)",
   )
-    .bind(await sha256(state), nonce, codeVerifier, now + OAUTH_STATE_TTL_SECONDS)
+    .bind(await sha256(state), nonce, codeVerifier, now + OAUTH_STATE_TTL_SECONDS, mobileRedirectUri, mobileCodeChallenge)
     .run();
 
   const redirectUri = `${getAppOrigin(request, env)}/api/auth/google/callback`;
@@ -311,28 +395,34 @@ async function startGoogleSignIn(request: Request, env: Environment): Promise<Re
     prompt: "select_account",
   }).toString();
 
-  return redirectResponse(
-    authorizationUrl.toString(),
-    [cookieHeader(OAUTH_STATE_COOKIE, state, OAUTH_STATE_TTL_SECONDS)],
-    302,
-  );
+  return redirectResponse(authorizationUrl.toString(), mobileRedirectUri
+    ? []
+    : [cookieHeader(OAUTH_STATE_COOKIE, state, OAUTH_STATE_TTL_SECONDS)], 302);
 }
 
 async function consumeOAuthState(
   request: Request,
   env: Environment,
   returnedState: string,
-): Promise<{ nonce: string; codeVerifier: string } | null> {
+): Promise<{ nonce: string; codeVerifier: string; nativeRedirectUri: string | null; nativeCodeChallenge: string | null } | null> {
   const cookieState = readCookie(request, OAUTH_STATE_COOKIE);
-  if (!cookieState || cookieState !== returnedState) return null;
-  const stateHash = await sha256(returnedState);
   const now = Math.floor(Date.now() / 1000);
+  const stateHash = await sha256(returnedState);
   const pending = await env.DB.prepare(
-    "DELETE FROM oauth_states WHERE state_hash = ? AND expires_at > ? RETURNING nonce, code_verifier AS codeVerifier",
+    "SELECT nonce, code_verifier AS codeVerifier, native_redirect_uri AS nativeRedirectUri, native_code_challenge AS nativeCodeChallenge FROM oauth_states WHERE state_hash = ? AND expires_at > ?",
   )
     .bind(stateHash, now)
-    .first<{ nonce: string; codeVerifier: string }>();
-  return pending ?? null;
+    .first<{
+      nonce: string
+      codeVerifier: string
+      nativeRedirectUri: string | null
+      nativeCodeChallenge: string | null
+    }>();
+  if (!pending || (!pending.nativeRedirectUri && (!cookieState || cookieState !== returnedState))) return null;
+  const consumed = await env.DB.prepare("DELETE FROM oauth_states WHERE state_hash = ? AND expires_at > ?")
+    .bind(stateHash, now)
+    .run();
+  return consumed.meta.changes ? pending : null;
 }
 
 async function seedStarterCategories(env: Environment, userId: string): Promise<void> {
@@ -367,16 +457,16 @@ async function seedStarterCategories(env: Environment, userId: string): Promise<
 
 async function finishGoogleSignIn(request: Request, env: Environment): Promise<Response> {
   const url = new URL(request.url);
-  if (url.searchParams.has("error")) return authRedirect(request, env, "cancelled");
-
   const state = url.searchParams.get("state");
-  const code = url.searchParams.get("code");
-  if (!state || !code || !env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) {
+  if (!state || !env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) {
     return authRedirect(request, env, "error");
   }
 
   const pendingState = await consumeOAuthState(request, env, state);
   if (!pendingState) return authRedirect(request, env, "error");
+  if (url.searchParams.has("error")) return googleAuthFailure(request, env, pendingState, "cancelled");
+  const code = url.searchParams.get("code");
+  if (!code) return googleAuthFailure(request, env, pendingState, "error");
 
   const redirectUri = `${getAppOrigin(request, env)}/api/auth/google/callback`;
   const tokenResponse = await fetch("https://oauth2.googleapis.com/token", {
@@ -391,10 +481,10 @@ async function finishGoogleSignIn(request: Request, env: Environment): Promise<R
       redirect_uri: redirectUri,
     }),
   });
-  if (!tokenResponse.ok) return authRedirect(request, env, "error");
+  if (!tokenResponse.ok) return googleAuthFailure(request, env, pendingState, "error");
 
   const tokenBody = await tokenResponse.json().catch(() => null) as { id_token?: string } | null;
-  if (!tokenBody?.id_token) return authRedirect(request, env, "error");
+  if (!tokenBody?.id_token) return googleAuthFailure(request, env, pendingState, "error");
 
   let claims: GoogleClaims;
   try {
@@ -404,13 +494,13 @@ async function finishGoogleSignIn(request: Request, env: Environment): Promise<R
     });
     claims = verified.payload as GoogleClaims;
   } catch {
-    return authRedirect(request, env, "error");
+    return googleAuthFailure(request, env, pendingState, "error");
   }
 
   const googleSub = cleanText(claims.sub, 255);
   const email = cleanText(claims.email, 320).toLowerCase();
   if (!googleSub || !email || claims.email_verified !== true || claims.nonce !== pendingState.nonce) {
-    return authRedirect(request, env, "error");
+    return googleAuthFailure(request, env, pendingState, "error");
   }
 
   const now = Math.floor(Date.now() / 1000);
@@ -430,9 +520,22 @@ async function finishGoogleSignIn(request: Request, env: Environment): Promise<R
   const user = await env.DB.prepare("SELECT id, email, display_name AS displayName FROM app_users WHERE google_sub = ?")
     .bind(googleSub)
     .first<BudgetUser>();
-  if (!user) return authRedirect(request, env, "error");
+  if (!user) return googleAuthFailure(request, env, pendingState, "error");
 
   await seedStarterCategories(env, user.id);
+
+  if (pendingState.nativeRedirectUri && !pendingState.nativeCodeChallenge) {
+    return googleAuthFailure(request, env, pendingState, "error");
+  }
+  if (pendingState.nativeRedirectUri && pendingState.nativeCodeChallenge) {
+    const exchangeCode = randomUrlToken();
+    await env.DB.prepare("INSERT INTO native_auth_codes (code_hash, user_id, code_challenge, expires_at) VALUES (?, ?, ?, ?)")
+      .bind(await sha256(exchangeCode), user.id, pendingState.nativeCodeChallenge, now + 60)
+      .run();
+    const destination = new URL(pendingState.nativeRedirectUri);
+    destination.searchParams.set("code", exchangeCode);
+    return redirectResponse(destination.toString(), [], 302);
+  }
 
   const sessionToken = randomUrlToken();
   const tokenHash = await sha256(sessionToken);
@@ -448,8 +551,21 @@ async function finishGoogleSignIn(request: Request, env: Environment): Promise<R
   ]);
 }
 
+function googleAuthFailure(
+  request: Request,
+  env: Environment,
+  pendingState: { nativeRedirectUri: string | null; nativeCodeChallenge?: string | null },
+  reason: "error" | "cancelled",
+): Response {
+  if (!pendingState.nativeRedirectUri) return authRedirect(request, env, reason);
+  const destination = new URL(pendingState.nativeRedirectUri);
+  destination.searchParams.set("error", reason);
+  return redirectResponse(destination.toString(), [], 302);
+}
+
 async function getActiveSession(request: Request, env: Environment): Promise<ActiveSession | null> {
-  const token = readCookie(request, SESSION_COOKIE);
+  const bearerMatch = request.headers.get("authorization")?.match(/^Bearer ([A-Za-z0-9_-]+)$/);
+  const token = bearerMatch?.[1] ?? readCookie(request, SESSION_COOKIE);
   if (!token) return null;
 
   const tokenHash = await sha256(token);
@@ -476,11 +592,19 @@ async function getActiveSession(request: Request, env: Environment): Promise<Act
   return {
     tokenHash,
     user: { id: record.id, email: record.email, displayName: record.displayName },
+    authMethod: bearerMatch ? "bearer" : "cookie",
   };
 }
 
 function parseSessionToken(request: Request): string | null {
   return readCookie(request, SESSION_COOKIE);
+}
+
+function refreshCookieSession(response: Response, request: Request): Response {
+  const token = parseSessionToken(request);
+  return token
+    ? appendCookies(response, [cookieHeader(SESSION_COOKIE, token, SESSION_TTL_SECONDS)])
+    : response;
 }
 
 async function handleApi(request: Request, env: Environment): Promise<Response> {
@@ -497,6 +621,82 @@ async function handleApi(request: Request, env: Environment): Promise<Response> 
   }
   if (path === "/api/auth/google/callback" && method === "GET") {
     return await finishGoogleSignIn(request, env);
+  }
+
+  if (path === "/api/native/auth/google/start" && method === "GET") {
+    const redirectUri = nativeRedirectUri(url.searchParams.get("redirect_uri"), env);
+    const codeChallenge = url.searchParams.get("code_challenge");
+    if (!redirectUri || !codeChallenge || !/^[A-Za-z0-9_-]{43}$/.test(codeChallenge)) {
+      return json({ error: "The app callback URL or proof key is not valid." }, 400);
+    }
+    return await startGoogleSignIn(request, env, redirectUri, codeChallenge);
+  }
+
+  if (path === "/api/native/auth/google/exchange" && method === "POST") {
+    const body = await readJson(request);
+    const code = body && typeof body === "object" ? cleanText((body as Record<string, unknown>).code, 100) : "";
+    const codeVerifier = body && typeof body === "object" ? cleanText((body as Record<string, unknown>).codeVerifier, 128) : "";
+    if (!code || !/^[A-Za-z0-9._~-]{43,128}$/.test(codeVerifier)) {
+      return json({ error: "The Google sign-in code or proof key is missing." }, 400);
+    }
+    const now = Math.floor(Date.now() / 1000);
+    await env.DB.prepare("DELETE FROM native_auth_codes WHERE expires_at <= ?").bind(now).run();
+    const codeChallenge = await base64UrlSha256(codeVerifier);
+    const exchanged = await env.DB.prepare("DELETE FROM native_auth_codes WHERE code_hash = ? AND code_challenge = ? AND expires_at > ? RETURNING user_id AS userId")
+      .bind(await sha256(code), codeChallenge, now)
+      .first<{ userId: string }>();
+    if (!exchanged) return json({ error: "The Google sign-in code expired or was already used. Please try again." }, 401);
+    return createNativeSession(env, exchanged.userId);
+  }
+
+  if ((path === "/api/native/auth/signup" || path === "/api/native/auth/password/login") && method === "POST") {
+    const parsed = parsePasswordAuth(await readJson(request));
+    if (!parsed) return json({ error: "Use a valid email address and a password between 12 and 256 characters." }, 400);
+    const now = Math.floor(Date.now() / 1000);
+    if (path === "/api/native/auth/signup") {
+      const exists = await env.DB.prepare("SELECT id FROM app_users WHERE lower(email) = ? LIMIT 1").bind(parsed.email).first<{ id: string }>();
+      if (exists) return json({ error: "This email is already in use. Sign in with Google if it belongs to your Google account." }, 409);
+      const userId = crypto.randomUUID();
+      const salt = randomUrlToken(16);
+      await env.DB.prepare("INSERT INTO app_users (id, google_sub, email, display_name, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
+        .bind(userId, `email:${crypto.randomUUID()}`, parsed.email, parsed.displayName, now, now).run();
+      await env.DB.prepare("INSERT INTO password_credentials (user_id, email, password_salt, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
+        .bind(userId, parsed.email, salt, await hashPassword(parsed.password, salt), now, now).run();
+      return createNativeSession(env, userId);
+    }
+    const credential = await env.DB.prepare("SELECT user_id AS userId, password_salt AS salt, password_hash AS passwordHash FROM password_credentials WHERE email = ?")
+      .bind(parsed.email).first<{ userId: string; salt: string; passwordHash: string }>();
+    const candidate = await hashPassword(parsed.password, credential?.salt ?? randomUrlToken(16));
+    let mismatch = candidate.length ^ (credential?.passwordHash.length ?? 64);
+    for (let i = 0; i < Math.max(candidate.length, credential?.passwordHash.length ?? 64); i++) mismatch |= candidate.charCodeAt(i) ^ (credential?.passwordHash.charCodeAt(i) ?? 0);
+    if (!credential || mismatch !== 0) return json({ error: "Email or password is incorrect." }, 401);
+    return createNativeSession(env, credential.userId);
+  }
+
+  if (path === "/api/native/auth/me" && method === "GET") {
+    const session = await getActiveSession(request, env);
+    return json({ user: session?.user ?? null });
+  }
+
+  if (path === "/api/native/auth/logout" && method === "POST") {
+    const session = await getActiveSession(request, env);
+    if (session) await env.DB.prepare("DELETE FROM auth_sessions WHERE token_hash = ?").bind(session.tokenHash).run();
+    return json({ signedOut: true });
+  }
+
+  if (path === "/api/native/auth/password/set" && method === "POST") {
+    const session = await getActiveSession(request, env);
+    if (!session) return json({ error: "Sign in to continue." }, 401);
+    if (session.authMethod !== "bearer" && !requiresSameOrigin(request)) {
+      return json({ error: "Cross-origin requests are not allowed." }, 403);
+    }
+    const parsed = parsePasswordAuth(await readJson(request));
+    if (!parsed || parsed.email !== session.user.email) return json({ error: "Use a password of at least 12 characters for this account email." }, 400);
+    const now = Math.floor(Date.now() / 1000);
+    const salt = randomUrlToken(16);
+    await env.DB.prepare("INSERT INTO password_credentials (user_id, email, password_salt, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET password_salt = excluded.password_salt, password_hash = excluded.password_hash, updated_at = excluded.updated_at")
+      .bind(session.user.id, session.user.email, salt, await hashPassword(parsed.password, salt), now, now).run();
+    return json({ passwordSet: true });
   }
 
   if ((path === "/api/auth/signup" || path === "/api/auth/password/login") && method === "POST") {
@@ -541,10 +741,9 @@ async function handleApi(request: Request, env: Environment): Promise<Response> 
 
   if (path === "/api/auth/me" && method === "GET") {
     const session = await getActiveSession(request, env);
-    const response = json({ user: session?.user ?? null });
-    return session
-      ? appendCookies(response, [cookieHeader(SESSION_COOKIE, parseSessionToken(request) ?? "", SESSION_TTL_SECONDS)])
-      : response;
+    return session?.authMethod === "cookie"
+      ? appendCookies(json({ user: session.user }), [cookieHeader(SESSION_COOKIE, parseSessionToken(request) ?? "", SESSION_TTL_SECONDS)])
+      : json({ user: session?.user ?? null });
   }
 
   if (path === "/api/auth/logout" && method === "POST") {
@@ -563,7 +762,7 @@ async function handleApi(request: Request, env: Environment): Promise<Response> 
 
   const session = await getActiveSession(request, env);
   if (!session) return json({ error: "Sign in to continue." }, 401);
-  if (method !== "GET" && !requiresSameOrigin(request)) {
+  if (method !== "GET" && session.authMethod !== "bearer" && !requiresSameOrigin(request)) {
     return json({ error: "Cross-origin requests are not allowed." }, 403);
   }
   const userId = session.user.id;
@@ -577,7 +776,7 @@ async function handleApi(request: Request, env: Environment): Promise<Response> 
     )
       .bind(userId)
       .all<CategoryRecord>();
-    return appendCookies(json(results), [cookieHeader(SESSION_COOKIE, parseSessionToken(request) ?? "", SESSION_TTL_SECONDS)]);
+    return refreshCookieSession(json(results), request);
   }
 
   if (path === "/api/categories" && method === "POST") {
@@ -597,9 +796,7 @@ async function handleApi(request: Request, env: Environment): Promise<Response> 
       .bind(id, userId, category.name, category.type, category.color, category.icon, nextOrder?.nextOrder ?? 1, now, now)
       .run();
 
-    return appendCookies(json({ ...category, id, sort_order: nextOrder?.nextOrder ?? 1 }, 201), [
-      cookieHeader(SESSION_COOKIE, parseSessionToken(request) ?? "", SESSION_TTL_SECONDS),
-    ]);
+    return refreshCookieSession(json({ ...category, id, sort_order: nextOrder?.nextOrder ?? 1 }, 201), request);
   }
 
   const categoryMatch = path.match(/^\/api\/categories\/([^/]+)$/);
@@ -614,9 +811,7 @@ async function handleApi(request: Request, env: Environment): Promise<Response> 
       .bind(category.name, category.type, category.color, category.icon, Math.floor(Date.now() / 1000), id, userId)
       .run();
     if (!result.meta.changes) return json({ error: "Category not found." }, 404);
-    return appendCookies(json({ ...category, id }), [
-      cookieHeader(SESSION_COOKIE, parseSessionToken(request) ?? "", SESSION_TTL_SECONDS),
-    ]);
+    return refreshCookieSession(json({ ...category, id }), request);
   }
 
   const transactionQuery = [
@@ -640,7 +835,7 @@ async function handleApi(request: Request, env: Environment): Promise<Response> 
 
   if (path === "/api/transactions" && method === "GET") {
     const { results } = await env.DB.prepare(transactionQuery).bind(userId).all<TransactionRecord>();
-    return appendCookies(json(results), [cookieHeader(SESSION_COOKIE, parseSessionToken(request) ?? "", SESSION_TTL_SECONDS)]);
+    return refreshCookieSession(json(results), request);
   }
 
   if (path === "/api/transactions" && method === "POST") {
@@ -660,9 +855,7 @@ async function handleApi(request: Request, env: Environment): Promise<Response> 
     )
       .bind(id, userId, transaction.type, transaction.amountCents, transaction.categoryId, transaction.transactionDate, transaction.note, now, now)
       .run();
-    return appendCookies(json({ id, ...transaction, createdAt: now, updatedAt: now }, 201), [
-      cookieHeader(SESSION_COOKIE, parseSessionToken(request) ?? "", SESSION_TTL_SECONDS),
-    ]);
+    return refreshCookieSession(json({ id, ...transaction, createdAt: now, updatedAt: now }, 201), request);
   }
 
   const transactionMatch = path.match(/^\/api\/transactions\/([^/]+)$/);
@@ -684,9 +877,7 @@ async function handleApi(request: Request, env: Environment): Promise<Response> 
       .bind(transaction.type, transaction.amountCents, transaction.categoryId, transaction.transactionDate, transaction.note, now, id, userId)
       .run();
     if (!result.meta.changes) return json({ error: "Transaction not found." }, 404);
-    return appendCookies(json({ id, ...transaction, updatedAt: now }), [
-      cookieHeader(SESSION_COOKIE, parseSessionToken(request) ?? "", SESSION_TTL_SECONDS),
-    ]);
+    return refreshCookieSession(json({ id, ...transaction, updatedAt: now }), request);
   }
 
   if (transactionMatch && method === "DELETE") {
@@ -695,9 +886,7 @@ async function handleApi(request: Request, env: Environment): Promise<Response> 
       .bind(id, userId)
       .run();
     if (!result.meta.changes) return json({ error: "Transaction not found." }, 404);
-    return appendCookies(json({ id, deleted: true }), [
-      cookieHeader(SESSION_COOKIE, parseSessionToken(request) ?? "", SESSION_TTL_SECONDS),
-    ]);
+    return refreshCookieSession(json({ id, deleted: true }), request);
   }
 
   return json({ error: "Not found." }, 404);

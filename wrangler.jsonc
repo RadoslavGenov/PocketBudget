@@ -29,7 +29,8 @@
     }
   },
   "vars": {
-    "APP_ORIGIN": "https://my-personal-budget.trackbudget.workers.dev"
+    "APP_ORIGIN": "https://my-personal-budget.trackbudget.workers.dev",
+    "MOBILE_APP_SCHEME": "pocketbudget"
   },
   "d1_databases": [
     {
