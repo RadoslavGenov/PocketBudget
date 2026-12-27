@@ -1014,7 +1014,10 @@ function App() {
                                     size={17}
                                   />
                                 </span>
-                                <span className="group-title">
+                                <span
+                                  className="group-title"
+                                  style={{ color: group.category?.color }}
+                                >
                                   {group.category?.name ?? 'Category'}
                                   <small>{group.items.length}</small>
                                 </span>
