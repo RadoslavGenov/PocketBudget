@@ -14,6 +14,16 @@ A public budgeting app with private accounts. Anyone with a Google account can s
 
 The app starts in EUR. This first version uses one currency.
 
+## Code layout
+
+- `src/App.tsx` routes between privacy, authentication, and the signed-in dashboard.
+- `src/features/app/useBudgetController.ts` owns browser session state and budget actions.
+- `src/features/auth/` contains the sign-in screen.
+- `src/features/budget/` contains the dashboard composition and the overview, entry, activity, and category components.
+- `src/lib/` contains API access, shared data types, money/date helpers, icon mappings, and budget calculations.
+- `worker/index.ts` owns the HTTP API and authentication/session handling.
+- `mobile/` is the Expo and React Native app; its layout is documented in `mobile/README.md`.
+
 ## Run locally
 
 Requirements: Node.js 22.19 or newer and npm. This project has Node.js 22.23.4 installed through nvm; select it in a terminal with `nvm use 22.23.4` before building or deploying.

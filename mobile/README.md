@@ -2,6 +2,16 @@
 
 Native PocketBudget for iOS and Android, built with Expo and React Native. The app talks to the same Cloudflare Worker and D1 data as the web app.
 
+## Code layout
+
+- `App.tsx` provides safe areas and selects the authentication or dashboard screen.
+- `src/hooks/usePocketBudget.ts` coordinates native session, budget, and modal actions.
+- `src/api.ts` is the typed Worker client and secure session storage adapter.
+- `src/domain/` holds date, grouping, and display helpers plus screen state types.
+- `src/screens/` contains the authentication and dashboard layouts.
+- `src/components/` contains activity, entry and category modals, shared modal primitives, and account sheets.
+- `src/styles.ts` and `src/theme.ts` keep native layout and palette out of the screen components.
+
 ## Run locally
 
 Requirements: Node.js 22.13 or newer, npm, and an Android emulator or iOS simulator. A physical phone can also use an Expo development build.
